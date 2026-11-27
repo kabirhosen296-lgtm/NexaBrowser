@@ -1,0 +1,355 @@
+import path from 'path';
+import { fileURLToPath } from 'url';
+import { app, BrowserWindow, ipcMain, session } from 'electron';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+interface HumanTypingOptions {
+  minDelayMs?: number;
+  maxDelayMs?: number;
+  punctuationPauseMs?: number;
+  typoCorrectionRate?: number;
+}
+
+interface DesktopProfilePayload {
+  id: string;
+  name: string;
+  partitionKey: string;
+  userAgent: string;
+  acceptLanguage: string;
+  languages?: string[];
+  platform?: string;
+  hardwareConcurrency?: number;
+  deviceMemory?: number;
+  maxTouchPoints?: number;
+  screenWidth: number;
+  screenHeight: number;
+  devicePixelRatio?: number;
+  timezone?: string;
+  doNotTrack?: 'unspecified' | '1' | '0';
+  webglVendor?: string;
+  webglRenderer?: string;
+  canvasMode?: 'noise' | 'real';
+  canvasSeed?: string;
+  audioMode?: 'noise' | 'real';
+  audioSeed?: string;
+  strictLeakGuard?: boolean;
+  webrtcMode: 'forward' | 'replace' | 'real' | 'disabled' | 'disable_udp';
+  geoPermission: 'ask' | 'allow' | 'block';
+  geolocation?: { latitude: number; longitude: number; accuracy: number } | null;
+  humanTyping?: {
+    enabled?: boolean;
+    pasteMode?: 'typing' | 'paste';
+    minDelayMs?: number;
+    maxDelayMs?: number;
+    punctuationPauseMs?: number;
+    typoCorrectionRate?: number;
+  };
+  proxy: {
+    mode: 'direct' | 'http' | 'https' | 'socks5';
+    host: string;
+    port: number | null;
+    username: string;
+    password?: string;
+  };
+  startUrl?: string;
+}
+
+const activeProfileWindows = new Map<string, BrowserWindow>();
+let controlWindow: BrowserWindow | null = null;
+
+function sleep(ms: number) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function randomBetween(min: number, max: number) {
+  return Math.floor(Math.random() * (max - min + 1)) + min;
+}
+
+function isSafeHttpUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl);
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:';
+  } catch {
+    return false;
+  }
+}
+
+function isLocalPrivateHost(hostname: string): boolean {
+  const lower = hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  return (
+    lower === 'localhost' ||
+    lower === '127.0.0.1' ||
+    lower === '::1' ||
+    lower === '169.254.169.254' ||
+    lower.startsWith('10.') ||
+    lower.startsWith('192.168.') ||
+    /^172\.(1[6-9]|2\d|3[0-1])\./.test(lower)
+  );
+}
+
+function createControlWindow() {
+  controlWindow = new BrowserWindow({
+    width: 1440,
+    height: 900,
+    title: 'NexaBrowser — Desktop Profile Manager',
+    backgroundColor: '#090b10',
+    webPreferences: {
+      preload: path.join(__dirname, 'preload.js'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: true,
+    },
+  });
+
+  const devUrl = process.env.NEXA_SERVER_URL || 'http://127.0.0.1:3000';
+  const allowedOrigin = new URL(devUrl).origin;
+  controlWindow.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+  controlWindow.webContents.on('will-navigate', (event, targetUrl) => {
+    try {
+      if (new URL(targetUrl).origin !== allowedOrigin) {
+        event.preventDefault();
+      }
+    } catch {
+      event.preventDefault();
+    }
+  });
+  controlWindow.loadURL(devUrl);
+}
+
+async function launchIsolatedChromiumProfile(payload: DesktopProfilePayload) {
+  const existing = activeProfileWindows.get(payload.id);
+  if (existing && !existing.isDestroyed()) {
+    existing.focus();
+    return { ok: true, reused: true, partition: payload.partitionKey };
+  }
+
+  // Dedicated persistent Chromium session partition:
+  // Isolates cookies, localStorage, IndexedDB, browsing history, and HTTP cache on disk.
+  const partition = payload.partitionKey || `persist:${payload.id.toLowerCase()}`;
+  const profileSession = session.fromPartition(partition, { cache: true });
+
+  // Configure isolated proxy rules for this profile's session only
+  if (payload.proxy.mode !== 'direct' && payload.proxy.host && payload.proxy.port) {
+    const scheme = payload.proxy.mode === 'socks5' ? 'socks5' : payload.proxy.mode === 'https' ? 'https' : 'http';
+    await profileSession.setProxy({
+      proxyRules: `${scheme}://${payload.proxy.host}:${payload.proxy.port}`,
+      proxyBypassRules: '<local>',
+    });
+  } else {
+    await profileSession.setProxy({ proxyRules: 'direct://' });
+  }
+
+  // Apply documented User-Agent & Accept-Language headers on every outbound request in this session
+  profileSession.webRequest.onBeforeSendHeaders((details, callback) => {
+    const headers = { ...details.requestHeaders };
+    delete headers['X-Client-Data'];
+    if (payload.userAgent) headers['User-Agent'] = payload.userAgent;
+    if (payload.acceptLanguage) headers['Accept-Language'] = payload.acceptLanguage;
+    if (payload.doNotTrack === '1') headers['DNT'] = '1';
+    callback({ requestHeaders: headers });
+  });
+
+  // Enforce Geolocation / Hardware / Media permissions per profile security policy
+  const blockedHardwarePerms = new Set(['usb', 'hid', 'serial', 'midi', 'midiSysex', 'pointerLock', 'notifications']);
+  profileSession.setPermissionRequestHandler((_wc, permission, callback) => {
+    if (permission === 'geolocation') {
+      callback(payload.geoPermission === 'allow');
+      return;
+    }
+    if (permission === 'media' && payload.webrtcMode === 'disabled') {
+      callback(false);
+      return;
+    }
+    if (payload.strictLeakGuard !== false && blockedHardwarePerms.has(permission)) {
+      callback(false);
+      return;
+    }
+    callback(true);
+  });
+
+  const encodedProfile = Buffer.from(
+    JSON.stringify({
+      platform: payload.platform,
+      languages: payload.languages,
+      hardwareConcurrency: payload.hardwareConcurrency,
+      deviceMemory: payload.deviceMemory,
+      maxTouchPoints: payload.maxTouchPoints,
+      screenWidth: payload.screenWidth,
+      screenHeight: payload.screenHeight,
+      devicePixelRatio: payload.devicePixelRatio,
+      timezone: payload.timezone,
+      doNotTrack: payload.doNotTrack,
+      webglVendor: payload.webglVendor,
+      webglRenderer: payload.webglRenderer,
+      canvasMode: payload.canvasMode,
+      canvasSeed: payload.canvasSeed,
+      audioMode: payload.audioMode,
+      audioSeed: payload.audioSeed,
+      webrtcMode: payload.webrtcMode,
+      geoPermission: payload.geoPermission,
+      geolocation: payload.geolocation,
+      humanTyping: payload.humanTyping,
+    }),
+    'utf8',
+  ).toString('base64');
+
+  const profileWin = new BrowserWindow({
+    width: Math.min(Math.max(payload.screenWidth || 1280, 400), 1920),
+    height: Math.min(Math.max(payload.screenHeight || 800, 500), 1200),
+    title: `${payload.name} (${payload.id}) — NexaBrowser`,
+    webPreferences: {
+      partition,
+      preload: path.join(__dirname, 'profile-preload.js'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: true,
+      backgroundThrottling: false,
+      additionalArguments: [`--nexa-profile=${encodedProfile}`],
+    },
+  });
+
+  if (payload.userAgent) {
+    profileWin.webContents.setUserAgent(payload.userAgent);
+  }
+
+  // Documented Electron WebRTC IP handling policy
+  if (payload.webrtcMode === 'disabled' || payload.webrtcMode === 'disable_udp') {
+    profileWin.webContents.setWebRTCIPHandlingPolicy('disable_non_proxied_udp');
+  } else if (payload.webrtcMode === 'forward') {
+    profileWin.webContents.setWebRTCIPHandlingPolicy('default_public_interface_only');
+  } else {
+    profileWin.webContents.setWebRTCIPHandlingPolicy('default');
+  }
+
+  // Restrict popups and navigation schemes inside isolated profile windows
+  profileWin.webContents.setWindowOpenHandler(({ url }) => {
+    if (!isSafeHttpUrl(url)) return { action: 'deny' };
+    if (payload.strictLeakGuard !== false && isLocalPrivateHost(new URL(url).hostname)) {
+      return { action: 'deny' };
+    }
+    return { action: 'allow' };
+  });
+  profileWin.webContents.on('will-navigate', (event, targetUrl) => {
+    if (!isSafeHttpUrl(targetUrl)) {
+      event.preventDefault();
+      return;
+    }
+    if (payload.strictLeakGuard !== false && isLocalPrivateHost(new URL(targetUrl).hostname)) {
+      event.preventDefault();
+    }
+  });
+
+  // Scoped proxy-only credential authentication handler
+  profileWin.webContents.on('login', (event, _details, authInfo, callback) => {
+    if (authInfo.isProxy && payload.proxy.username) {
+      event.preventDefault();
+      callback(payload.proxy.username, payload.proxy.password || '');
+    }
+  });
+
+  profileWin.on('closed', () => {
+    activeProfileWindows.delete(payload.id);
+  });
+
+  const safeStartUrl =
+    payload.startUrl && isSafeHttpUrl(payload.startUrl)
+      ? payload.startUrl
+      : 'https://httpbin.org/anything';
+  activeProfileWindows.set(payload.id, profileWin);
+  await profileWin.loadURL(safeStartUrl);
+  return { ok: true, reused: false, partition };
+}
+
+async function dispatchHumanTyping(
+  win: BrowserWindow,
+  text: string,
+  options?: HumanTypingOptions,
+) {
+  const minDelay = Math.max(25, options?.minDelayMs ?? 65);
+  const maxDelay = Math.max(minDelay + 15, options?.maxDelayMs ?? 155);
+  const punctuationPause = Math.max(0, options?.punctuationPauseMs ?? 210);
+  const typoRate = Math.min(0.1, Math.max(0, options?.typoCorrectionRate ?? 0.02));
+  const adjacentChars = 'asdfghjklqwertyuiopzxcvbnm';
+
+  win.focus();
+  let typed = 0;
+
+  for (const ch of text) {
+    if (win.isDestroyed()) break;
+
+    if (/[a-z]/i.test(ch) && Math.random() < typoRate) {
+      const wrong = adjacentChars[Math.floor(Math.random() * adjacentChars.length)];
+      win.webContents.sendInputEvent({ type: 'keyDown', keyCode: wrong });
+      win.webContents.sendInputEvent({ type: 'char', keyCode: wrong });
+      win.webContents.sendInputEvent({ type: 'keyUp', keyCode: wrong });
+      await sleep(randomBetween(minDelay + 40, maxDelay + 75));
+      win.webContents.sendInputEvent({ type: 'keyDown', keyCode: 'Backspace' });
+      win.webContents.sendInputEvent({ type: 'keyUp', keyCode: 'Backspace' });
+      await sleep(randomBetween(minDelay, maxDelay));
+    }
+
+    if (ch === '\n') {
+      win.webContents.sendInputEvent({ type: 'keyDown', keyCode: 'Return' });
+      win.webContents.sendInputEvent({ type: 'keyUp', keyCode: 'Return' });
+    } else {
+      win.webContents.sendInputEvent({ type: 'keyDown', keyCode: ch });
+      win.webContents.sendInputEvent({ type: 'char', keyCode: ch });
+      win.webContents.sendInputEvent({ type: 'keyUp', keyCode: ch });
+    }
+
+    typed += 1;
+    const isBoundary = ch === ' ' || ch === '.' || ch === ',' || ch === '@' || ch === '\n';
+    await sleep(randomBetween(minDelay, maxDelay) + (isBoundary ? punctuationPause : 0));
+  }
+
+  return typed;
+}
+
+app.whenReady().then(() => {
+  ipcMain.handle('nexa:launch-profile', async (_event, payload) => {
+    return launchIsolatedChromiumProfile(payload as DesktopProfilePayload);
+  });
+
+  ipcMain.handle('nexa:stop-profile', async (_event, profileId) => {
+    const win = activeProfileWindows.get(String(profileId));
+    if (win && !win.isDestroyed()) {
+      win.close();
+    }
+    activeProfileWindows.delete(String(profileId));
+    return { ok: true };
+  });
+
+  ipcMain.handle('nexa:active-partitions', () => {
+    return Array.from(activeProfileWindows.keys());
+  });
+
+  ipcMain.handle('nexa:human-type', async (_event, rawArg) => {
+    const arg = (rawArg || {}) as {
+      profileId?: string;
+      text?: string;
+      options?: HumanTypingOptions;
+    };
+    const win = activeProfileWindows.get(String(arg.profileId || ''));
+    if (!win || win.isDestroyed()) {
+      return { ok: false, error: 'Profile Chromium window is not currently running.' };
+    }
+    const typedChars = await dispatchHumanTyping(win, String(arg.text || ''), arg.options);
+    return { ok: true, typedChars };
+  });
+
+  createControlWindow();
+
+  app.on('activate', () => {
+    if (!controlWindow || controlWindow.isDestroyed()) {
+      createControlWindow();
+    }
+  });
+});
+
+app.on('window-all-closed', () => {
+  if (process.platform !== 'darwin') {
+    app.quit();
+  }
+});
