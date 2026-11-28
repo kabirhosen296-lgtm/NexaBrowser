@@ -4,6 +4,7 @@ import https from 'https';
 import net from 'net';
 import tls from 'tls';
 import dns from 'dns';
+import fs from 'fs';
 import path from 'path';
 import crypto from 'crypto';
 import { fileURLToPath } from 'url';
@@ -1547,15 +1548,21 @@ async function startServer() {
     });
     app.use(vite.middlewares);
   } else {
-    const distDir = path.resolve(__dirname, 'dist');
+    const distCandidates = [
+      process.env.NEXA_DIST_DIR ? path.resolve(process.env.NEXA_DIST_DIR) : '',
+      path.resolve(__dirname, 'dist'),
+      path.resolve(__dirname, '..', 'dist'),
+    ].filter(Boolean);
+    const distDir = distCandidates.find((d) => fs.existsSync(d)) || distCandidates[0];
     app.use(express.static(distDir));
     app.get('*', (_req, res) => {
       res.sendFile(path.resolve(distDir, 'index.html'));
     });
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
-    console.log(`NexaBrowser server running on http://0.0.0.0:${PORT}`);
+  const host = process.env.NEXA_HOST || '0.0.0.0';
+  app.listen(PORT, host, () => {
+    console.log(`NexaBrowser server running on http://${host}:${PORT}`);
   });
 }
 

@@ -17,9 +17,17 @@ import type {
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const ROOT_DIR = path.resolve(__dirname, '..');
-const DATA_DIR = path.resolve(ROOT_DIR, 'data');
+const DATA_DIR = process.env.NEXA_DATA_DIR
+  ? path.resolve(process.env.NEXA_DATA_DIR)
+  : path.resolve(ROOT_DIR, 'data');
 const DB_PATH = path.resolve(DATA_DIR, 'nexabrowser.sqlite');
-const SCHEMA_PATH = path.resolve(__dirname, 'schema.sql');
+const SCHEMA_CANDIDATES = [
+  process.env.NEXA_SCHEMA_PATH ? path.resolve(process.env.NEXA_SCHEMA_PATH) : '',
+  path.resolve(__dirname, 'schema.sql'),
+  path.resolve(__dirname, 'db', 'schema.sql'),
+  path.resolve(ROOT_DIR, 'db', 'schema.sql'),
+].filter(Boolean);
+const SCHEMA_PATH = SCHEMA_CANDIDATES.find((p) => fs.existsSync(p)) || SCHEMA_CANDIDATES[0];
 
 if (!DB_PATH.startsWith(DATA_DIR + path.sep)) {
   throw new Error('Invalid SQLite database path.');

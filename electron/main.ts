@@ -1,9 +1,13 @@
+import fs from 'fs';
+import http from 'http';
+import net from 'net';
 import path from 'path';
+import { spawn, type ChildProcess } from 'child_process';
 import { fileURLToPath } from 'url';
 import { app, BrowserWindow, ipcMain, session } from 'electron';
 
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
+const currentDir =
+  typeof __dirname !== 'undefined' ? __dirname : path.dirname(fileURLToPath(import.meta.url));
 
 interface HumanTypingOptions {
   minDelayMs?: number;
@@ -58,6 +62,102 @@ interface DesktopProfilePayload {
 
 const activeProfileWindows = new Map<string, BrowserWindow>();
 let controlWindow: BrowserWindow | null = null;
+let embeddedServerProcess: ChildProcess | null = null;
+let activeServerUrl = process.env.NEXA_SERVER_URL || 'http://127.0.0.1:3000';
+
+function resolvePreloadScript(baseName: string): string {
+  const cjsPath = path.join(currentDir, `${baseName}.cjs`);
+  if (fs.existsSync(cjsPath)) return cjsPath;
+  return path.join(currentDir, `${baseName}.js`);
+}
+
+function resolveAppResource(...segments: string[]): string {
+  const resourcesPath = (process as NodeJS.Process & { resourcesPath?: string }).resourcesPath;
+  const unpacked = resourcesPath
+    ? path.join(resourcesPath, 'app.asar.unpacked', ...segments)
+    : '';
+  if (unpacked && fs.existsSync(unpacked)) return unpacked;
+  return path.join(currentDir, '..', ...segments);
+}
+
+function findFreeLocalPort(): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const srv = net.createServer();
+    srv.unref();
+    srv.on('error', reject);
+    srv.listen(0, '127.0.0.1', () => {
+      const addr = srv.address();
+      const port = typeof addr === 'object' && addr ? addr.port : 3847;
+      srv.close(() => resolve(port));
+    });
+  });
+}
+
+function waitForServerReady(url: string, timeoutMs = 15000): Promise<void> {
+  const started = Date.now();
+  return new Promise((resolve, reject) => {
+    const ping = () => {
+      const req = http.get(`${url}/api/auth/status`, (res) => {
+        res.resume();
+        if (res.statusCode && res.statusCode < 500) {
+          resolve();
+          return;
+        }
+        retry();
+      });
+      req.on('error', retry);
+      req.setTimeout(1000, () => {
+        req.destroy();
+        retry();
+      });
+    };
+    const retry = () => {
+      if (Date.now() - started > timeoutMs) {
+        reject(new Error('Timed out waiting for local NexaBrowser backend server.'));
+        return;
+      }
+      setTimeout(ping, 200);
+    };
+    ping();
+  });
+}
+
+async function ensureEmbeddedServer(): Promise<string> {
+  if (process.env.NEXA_SERVER_URL) {
+    activeServerUrl = process.env.NEXA_SERVER_URL;
+    return activeServerUrl;
+  }
+
+  const serverEntry = resolveAppResource('dist-server', 'server.mjs');
+  if (!fs.existsSync(serverEntry)) {
+    return activeServerUrl;
+  }
+
+  const port = await findFreeLocalPort();
+  const url = `http://127.0.0.1:${port}`;
+  const dataDir = path.join(app.getPath('userData'), 'data');
+  const distDir = resolveAppResource('dist');
+  const schemaPath = resolveAppResource('db', 'schema.sql');
+
+  embeddedServerProcess = spawn(process.execPath, [serverEntry], {
+    env: {
+      ...process.env,
+      ELECTRON_RUN_AS_NODE: '1',
+      NODE_ENV: 'production',
+      PORT: String(port),
+      NEXA_HOST: '127.0.0.1',
+      NEXA_DATA_DIR: dataDir,
+      NEXA_DIST_DIR: distDir,
+      NEXA_SCHEMA_PATH: schemaPath,
+    },
+    stdio: 'ignore',
+    windowsHide: true,
+  });
+
+  await waitForServerReady(url);
+  activeServerUrl = url;
+  return url;
+}
 
 function sleep(ms: number) {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -89,33 +189,32 @@ function isLocalPrivateHost(hostname: string): boolean {
   );
 }
 
-function createControlWindow() {
+function createControlWindow(targetUrl = activeServerUrl) {
   controlWindow = new BrowserWindow({
     width: 1440,
     height: 900,
     title: 'NexaBrowser — Desktop Profile Manager',
     backgroundColor: '#090b10',
     webPreferences: {
-      preload: path.join(__dirname, 'preload.js'),
+      preload: resolvePreloadScript('preload'),
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: true,
     },
   });
 
-  const devUrl = process.env.NEXA_SERVER_URL || 'http://127.0.0.1:3000';
-  const allowedOrigin = new URL(devUrl).origin;
+  const allowedOrigin = new URL(targetUrl).origin;
   controlWindow.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
-  controlWindow.webContents.on('will-navigate', (event, targetUrl) => {
+  controlWindow.webContents.on('will-navigate', (event, navUrl) => {
     try {
-      if (new URL(targetUrl).origin !== allowedOrigin) {
+      if (new URL(navUrl).origin !== allowedOrigin) {
         event.preventDefault();
       }
     } catch {
       event.preventDefault();
     }
   });
-  controlWindow.loadURL(devUrl);
+  controlWindow.loadURL(targetUrl);
 }
 
 async function launchIsolatedChromiumProfile(payload: DesktopProfilePayload) {
@@ -201,7 +300,7 @@ async function launchIsolatedChromiumProfile(payload: DesktopProfilePayload) {
     title: `${payload.name} (${payload.id}) — NexaBrowser`,
     webPreferences: {
       partition,
-      preload: path.join(__dirname, 'profile-preload.js'),
+      preload: resolvePreloadScript('profile-preload'),
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: true,
@@ -307,7 +406,7 @@ async function dispatchHumanTyping(
   return typed;
 }
 
-app.whenReady().then(() => {
+app.whenReady().then(async () => {
   ipcMain.handle('nexa:launch-profile', async (_event, payload) => {
     return launchIsolatedChromiumProfile(payload as DesktopProfilePayload);
   });
@@ -339,13 +438,21 @@ app.whenReady().then(() => {
     return { ok: true, typedChars };
   });
 
-  createControlWindow();
+  const serverUrl = await ensureEmbeddedServer();
+  createControlWindow(serverUrl);
 
   app.on('activate', () => {
     if (!controlWindow || controlWindow.isDestroyed()) {
-      createControlWindow();
+      createControlWindow(activeServerUrl);
     }
   });
+});
+
+app.on('will-quit', () => {
+  if (embeddedServerProcess && !embeddedServerProcess.killed) {
+    embeddedServerProcess.kill();
+    embeddedServerProcess = null;
+  }
 });
 
 app.on('window-all-closed', () => {

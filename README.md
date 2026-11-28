@@ -47,16 +47,22 @@ Install Electron desktop tooling locally (kept optional for cloud previews):
 ```bash
 npm install -D electron electron-builder
 npm run build
-npx tsc electron/main.ts electron/preload.ts --outDir dist-electron --module nodenext --target es2022
-npx electron dist-electron/main.js
+npm run electron:compile
+npx electron dist-electron/main.cjs
 ```
 
-### 5. Build Windows Desktop Installer (`.exe`)
+### 5. Build Windows Desktop Installer & Portable `.exe`
+**Option A — Automatic via GitHub Actions (No Windows PC required):**
+1. Push this repository (including `.github/workflows/build-windows.yml`) to GitHub (`main` or `master` branch).
+2. Open your repository's **Actions** tab → click **Build Windows EXE** (or trigger **Run workflow** manually).
+3. Download **`NexaBrowser-Windows-x64`** from the workflow run's **Artifacts** (`NexaBrowser-Setup-1.0.0-x64.exe` & `NexaBrowser-Portable-1.0.0-x64.exe`).
+
+**Option B — Local Windows Build:**
 ```bash
-npm run build
-npx electron-builder --win --config electron-builder.yml
+npm install -D electron electron-builder
+npm run electron:build:win
 ```
-The Windows NSIS installer will be output to `release/`.
+The Windows NSIS installer and Portable `.exe` will be output to `release/`.
 
 ## Database Schema
 
